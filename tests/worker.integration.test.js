@@ -175,9 +175,134 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('przypominamy.com SMS', () => {
+  const gateway = 'https://api.przypominamy.com/v1/messages';
+  const direct = 'https://api.smsapi.pl/sms.do';
+  const bindings = { PRZYPOMINAMY_API_KEY: 'test-primary', SMSAPI_TOKEN: 'test-backup', SMS_SENDER: 'Skoczna' };
+  const id = '194cd424-f714-479b-87fd-ddeaef0a27ce';
+  const run = () => runScheduled('*/5 * * * *', bindings);
+  const state = () => env.DB.prepare(
+    'SELECT status, provider_message_id, attempt_count FROM notification_outbox WHERE id=?1'
+  ).bind(id).first();
+  async function seed() {
+    await env.DB.prepare(
+      `INSERT INTO notification_outbox (
+        id, entity_type, entity_id, event_key, channel, recipient, body,
+        status, attempt_count, next_attempt_at, created_at, updated_at
+      ) VALUES (?1, 'system', 'dual-sms', 'test', 'sms', '481234567',
+        'Test', 'pending', 0, ?2, ?2, ?2)`
+    ).bind(id, Date.now() - 1).run();
+  }
+
+  it('sends one SMS via gateway with the job ID and persists its message ID', async () => {
+    await seed();
+    const provider = vi.fn(async () => Response.json({ id: 'msg_1', status: 'queued' }, { status: 201 }));
+    vi.stubGlobal('fetch', provider);
+    await run();
+    expect(provider).toHaveBeenCalledTimes(1);
+    const [url, init] = provider.mock.calls[0];
+    expect(url).toBe(gateway);
+    expect(init.headers['Idempotency-Key']).toBe(id);
+    expect(init.headers.Authorization).toBe('Bearer test-primary');
+    expect(JSON.parse(init.body)).toMatchObject({ to: '48481234567', text: 'Test', purpose: expect.any(String) });
+    expect(await state()).toMatchObject({ status: 'sent', provider_message_id: 'msg_1' });
+  });
+
+  it.each([[401, 'unauthorized'], [402, 'insufficient_funds'], [0, 'ECONNREFUSED']])(
+    'allows fallback on %s/%s and protects direct retries with the same idx',
+    async (status, code) => {
+      await seed();
+      const bodies = [];
+      const provider = vi.fn(async (url, init) => {
+        if (url === gateway) {
+          if (!status) throw new TypeError('connect', { cause: { code } });
+          return Response.json({ error: { code } }, { status });
+        }
+        bodies.push(new URLSearchParams(init.body));
+        return Response.json({ error: bodies.length === 1 ? 500 : 53 }, { status: 400 });
+      });
+      vi.stubGlobal('fetch', provider);
+      await run();
+      expect((await state()).status).toBe('pending');
+      await env.DB.prepare('UPDATE notification_outbox SET next_attempt_at=0 WHERE id=?1').bind(id).run();
+      await run();
+      expect(provider.mock.calls.map(([url]) => url)).toEqual([gateway, direct, gateway, direct]);
+      for (const body of bodies) {
+        expect(body.get('idx')).toBe(id.replaceAll('-', ''));
+        expect(body.get('check_idx')).toBe('1');
+        expect(body.get('from')).toBe('Skoczna');
+      }
+      expect(await state()).toMatchObject({ status: 'sent', attempt_count: 2 });
+    },
+  );
+
+  it.each([
+    [400, 'invalid_request'], [401, 'insufficient_funds'], [402, 'settlement_overdue'],
+    [403, 'forbidden'], [422, 'invalid_request'], [429, 'rate_limited'],
+  ])('does not bypass a gateway refusal %s/%s', async (status, code) => {
+    await seed();
+    const provider = vi.fn(async () => Response.json({ error: { code } }, { status }));
+    vi.stubGlobal('fetch', provider);
+    await run();
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect((await state()).status).toBe('pending');
+  });
+
+  it.each(['timeout', '409', '503', 'invalid', 'unknown', 'fallback-503', 'fallback-timeout'])(
+    'stops automatic retries for %s',
+    async mode => {
+      await seed();
+      const provider = vi.fn(async url => {
+        if (url === gateway && mode.startsWith('fallback-')) {
+          return Response.json({ error: { code: 'unauthorized' } }, { status: 401 });
+        }
+        if (mode.endsWith('timeout')) throw new TypeError('network failure');
+        if (mode === 'unknown') return Response.json({ id: 'msg_2', status: 'unknown' }, { status: 201 });
+        if (mode === 'invalid') return new Response('bad response', { status: 201 });
+        return Response.json({ error: { code: 'failure' } }, { status: mode === '409' ? 409 : 503 });
+      });
+      vi.stubGlobal('fetch', provider);
+      await run();
+      await run();
+      expect(provider.mock.calls.map(([url]) => url)).toEqual(mode.startsWith('fallback-') ? [gateway, direct] : [gateway]);
+      expect(await state()).toEqual({
+        status: 'uncertain', attempt_count: 1, provider_message_id: mode === 'unknown' ? 'msg_2' : null,
+      });
+    },
+  );
+
+  it('warns the operator instead of marking a manual SMS sent after a timeout', async () => {
+    const { bookingId } = await seedReminderFallback('manual-sms');
+    const cookie = await adminCookie();
+    const provider = vi.fn(async () => { throw new TypeError('network failure'); });
+    vi.stubGlobal('fetch', provider);
+    const result = await directFetch('/admin/zlecenie', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ id: bookingId, action: 'send_sms', body: 'Test' }),
+    }, bindings);
+    expect(result.headers.get('Location')).toContain('sent=unknown');
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM messages').first()).toEqual({ n: 0 });
+  });
+
+  it('sends registration codes via the primary route without a direct token', async () => {
+    const provider = vi.fn(async () => Response.json({ id: 'msg_code', status: 'sent' }, { status: 201 }));
+    vi.stubGlobal('fetch', provider);
+    const result = await directPostJson('/api/game/register', {
+      phone: '600100200', nick: 'Zbyszek', consent: true,
+    }, { PRZYPOMINAMY_API_KEY: 'test-primary' });
+    expect(result.status).toBe(200);
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(provider.mock.calls[0][0]).toBe(gateway);
+    expect(JSON.parse(provider.mock.calls[0][1].body).purpose).toContain('Kod rejestracji');
+  });
+});
+
 describe('test isolation', () => {
   it('overrides local production-capable secrets with inert test bindings', () => {
     expect(env.ADMIN_PASSWORD).toBe('test-admin-password');
+    expect(env.PRZYPOMINAMY_API_KEY).toBe('');
     expect(env.SMSAPI_TOKEN).toBe('');
     expect(env.RESEND_API_KEY).toBe('');
     expect(env.WHATSAPP_TOKEN).toBe('');

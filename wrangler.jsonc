@@ -29,7 +29,7 @@
   // Cron co 5 minut obsługuje wyłącznie kolejkę powiadomień i jej backoff.
   // Cron 08:00 UTC = 09:00 lub 10:00 czasu Warszawy (zależnie od DST) uruchamia
   // zadania dobowe: przypomnienia, follow-upy, mailing sezonowy, opinie i cleanup.
-  // SMS przez SMSAPI (sekret SMSAPI_TOKEN), mail przez Resend (RESEND_API_KEY),
+  // SMS przez przypominamy.com (PRZYPOMINAMY_API_KEY), zapasowo SMSAPI (SMSAPI_TOKEN), mail przez Resend (RESEND_API_KEY),
   // opinie przez GOOGLE_PLACES_API_KEY. Bez tych sekretów Worker tylko loguje (dry-run) i kontynuuje.
   "triggers": {
     "crons": ["*/5 * * * *", "0 8 * * *"]

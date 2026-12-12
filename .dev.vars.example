@@ -20,7 +20,9 @@ FROM_EMAIL=rezerwacje@skocznarower.pl
 # Routing, żeby odpowiedzi klientów docierały nawet gdy przekierowanie @skocznarower.pl nie działa.
 REPLY_TO_EMAIL=
 
-# SMSAPI (opcjonalne, bez tokena SMS-y idą tylko do logów workera)
+# Główna trasa SMS. Bez klucza działa tylko SMSAPI.
+PRZYPOMINAMY_API_KEY=
+# SMSAPI jako zapasowa trasa
 # Token wygenerujesz w panelu SMSAPI → Ustawienia → Token API (OAuth)
 SMSAPI_TOKEN=
 SMS_SENDER=Info

@@ -24,6 +24,7 @@ export default defineConfig({
             RATE_LIMIT_SECRET: 'test-rate-limit-secret-not-for-production',
             TURNSTILE_SITE_KEY: '',
             TURNSTILE_SECRET_KEY: '',
+            PRZYPOMINAMY_API_KEY: '',
             SMSAPI_TOKEN: '',
             RESEND_API_KEY: '',
             NOTIFY_EMAIL: '',

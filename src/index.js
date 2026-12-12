@@ -3493,9 +3493,10 @@ async function deliverOutboxJob(env, job) {
   if (uncertain) {
     await env.DB.prepare(
       `UPDATE notification_outbox SET status='uncertain', attempt_count=?2,
+         provider_message_id=COALESCE(?4, provider_message_id),
          last_error='Provider outcome unknown; operator decision required', updated_at=?3
        WHERE id=?1 AND status='sending'`
-    ).bind(job.id, attempt, now).run();
+    ).bind(job.id, attempt, now, providerMessageId).run();
     return false;
   }
   if (ok) {
@@ -3991,6 +3992,7 @@ async function adminBookingDetail(env, url) {
   <h2>${escapeHtml(b.customer_name)} · ${escapeHtml(b.date)} ${escapeHtml(b.time_slot)} <span class="badge badge-${b.status}">${statusLabel(b.status)}</span></h2>
   ${adminToasts(msg, err)}
   ${saved ? '<p class="ok-msg">Zapisano.</p>' : ''}
+  ${sent === 'unknown' ? '<p class="err-msg">Brak potwierdzenia wysyłki SMS. Sprawdź historię u dostawcy przed ponowieniem.</p>' : ''}
   ${sent === '1' ? '<p class="ok-msg">SMS wysłany.</p>' : ''}
   ${sent === '0' ? '<p class="err-msg">Nie udało się wysłać SMS (sprawdź logi).</p>' : ''}
   <p class="muted">
@@ -4163,7 +4165,8 @@ async function adminSendSms(env, form) {
     return redirect(withParam('/admin/zlecenie?id=' + encodeURIComponent(id), 'err', 'brak-telefonu'));
   }
 
-  const ok = await sendSms(env, b.customer_phone, text).catch(e => { console.error('SMS panel error', e); return false; });
+  const { ok, uncertain } = await sendSms(env, b.customer_phone, text, { returnResult: true });
+  if (uncertain) return redirect('/admin/zlecenie?id=' + encodeURIComponent(id) + '&sent=unknown');
   if (ok) {
     await env.DB.prepare('INSERT INTO messages (id, booking_id, direction, channel, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)')
       .bind(crypto.randomUUID(), id, 'out', 'sms', text, Date.now()).run();
@@ -5160,7 +5163,9 @@ async function apiGameRegister(request, env) {
        last_sent_at = ?6`
   ).bind(phoneKey, codeHash, nick, body.marketing === true ? 1 : 0, now + GAME_CODE_TTL_MS, now, sameDay ? 1 : 0).run();
 
-  const sent = await sendSms(env, phoneKey, 'Kod do gry Skoczna Rider: ' + code + '. Wazny 10 minut.');
+  const sent = await sendSms(env, phoneKey, 'Kod do gry Skoczna Rider: ' + code + '. Wazny 10 minut.', {
+    purpose: 'Kod rejestracji do gry Skoczna Rider',
+  });
   if (!sent) return json({ error: 'Nie udało się wysłać SMS. Spróbuj za chwilę.' }, 502);
   return json({ ok: true, ttl: GAME_CODE_TTL_MS / 1000 });
 }
@@ -5610,39 +5615,82 @@ Rezygnacja z przypomnień: ${unsubscribeUrl}
 }
 
 /**
- * Wysyła SMS przez SMSAPI (smsapi.pl). Wymaga env.SMSAPI_TOKEN (OAuth token z panelu).
- * Bez tokena loguje treść do console (dry-run dla developmentu).
- *
- * Pole nadawcy: env.SMS_SENDER, fallback 'Info' (darmowy nadawca SMSAPI dostępny od razu).
- * Własna nazwa alfanumeryczna wymaga zatwierdzenia w panelu SMSAPI (1-3 dni).
+ * Pierwszą trasą jest przypominamy.com z domyślnym nadpisem konta.
+ * W kolejce jeden identyfikator zadania obsługuje wszystkie próby.
+ * Idempotencja obu usług jest niezależna. Po niepewnym wyniku nie zmieniamy trasy.
  */
 async function sendSms(env, phoneRaw, text, options = {}) {
-  const phone = normalizePhone(phoneRaw);
-  const target = phone.startsWith('48') ? phone : (phone.length === 9 ? '48' + phone : phone);
+  const phone = normalizePhone(phoneRaw).replace(/^\+/, '');
+  const target = phone.length === 9 ? '48' + phone : phone;
   const outcome = (ok, providerMessageId = null, uncertain = false) => options.returnResult
     ? { ok, providerMessageId, uncertain }
     : ok;
+  const key = env.PRZYPOMINAMY_API_KEY?.trim();
+  const id = options.idempotencyKey || crypto.randomUUID();
+
+  if (key) {
+    let response;
+    try {
+      response = await fetch('https://api.przypominamy.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${key}`,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': id,
+        },
+        body: JSON.stringify({
+          to: target, text,
+          purpose: options.purpose || 'Powiadomienie o obsłudze roweru lub warsztatach',
+        }),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10000),
+      });
+    } catch (error) {
+      // Workers zwykle zwraca ogólny TypeError. Sam wyjątek nie wyklucza wysyłki.
+      if (!['ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(error?.cause?.code)) {
+        return outcome(false, null, true);
+      }
+    }
+    if (response) {
+      const data = await response.json().catch(() => null);
+      const messageId = typeof data?.id === 'string' && data.id.startsWith('msg_') ? data.id : null;
+      if (response.ok) {
+        if (messageId && ['sent', 'queued', 'scheduled', 'delivered'].includes(data.status)) {
+          return outcome(true, messageId);
+        }
+        if (messageId && ['failed', 'rejected', 'cancelled', 'expired', 'undelivered'].includes(data.status)) {
+          return outcome(false, messageId);
+        }
+        return outcome(false, messageId, true);
+      }
+      const code = data?.error?.code;
+      const fallback = (response.status === 401 && code === 'unauthorized')
+        || (response.status === 402 && code === 'insufficient_funds');
+      if (!fallback) {
+        const refused = [400, 401, 402, 403, 422, 429].includes(response.status)
+          && typeof code === 'string' && Boolean(code.trim());
+        return outcome(false, null, !refused);
+      }
+    }
+  }
 
   if (!env.SMSAPI_TOKEN) {
-    console.log(JSON.stringify({ event: 'sms_dry_run', message_length: String(text || '').length }));
-    // Brak providera nie jest doręczeniem. Callery nie mogą stemplować rekordu jako wysłany.
+    console.log(JSON.stringify({ event: 'sms_unavailable', message_length: String(text || '').length }));
     return outcome(false);
   }
 
   try {
+    const idx = String(id).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 255);
+    if (!idx) return outcome(false);
     const body = new URLSearchParams({
       to: target,
       message: text,
       from: env.SMS_SENDER || 'Info',
       format: 'json',
       encoding: 'utf-8',
+      idx,
+      check_idx: '1',
     });
-    const idx = String(options.idempotencyKey || '').toLowerCase()
-      .replace(/[^a-z0-9]/g, '').slice(0, 255);
-    if (idx) {
-      body.set('idx', idx);
-      body.set('check_idx', '1');
-    }
     const r = await fetch('https://api.smsapi.pl/sms.do', {
       method: 'POST',
       headers: {
@@ -5651,20 +5699,20 @@ async function sendSms(env, phoneRaw, text, options = {}) {
         'Accept': 'application/json',
       },
       body,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(10000),
     });
-    const data = await r.json().catch(() => ({}));
-    if (idx && Number(data?.error) === 53) {
-      return outcome(true);
+    const data = await r.json().catch(() => null);
+    if (r.status >= 500 || r.status === 408 || !data || Number(data.error) === 105) {
+      return outcome(false, null, true);
     }
-    if (!r.ok || data?.error) {
-      console.error('SMS send failed', r.status, data);
-      return outcome(false);
-    }
-    return outcome(true, data?.list?.[0]?.id || data?.id || null);
-  } catch (e) {
-    console.error('SMS send exception', e);
-    // Stabilny SMSAPI idx chroni retry tego samego joba przed duplikatem przez 24h.
-    return outcome(false);
+    if (Number(data.error) === 53) return outcome(true);
+    if (data.error) return outcome(false);
+    const providerId = data.list?.[0]?.id || data.id;
+    if (!r.ok || !providerId) return outcome(false, null, true);
+    return outcome(true, String(providerId));
+  } catch {
+    return outcome(false, null, true);
   }
 }
 
